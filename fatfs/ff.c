@@ -117,7 +117,7 @@
 
 #include "ff.h"			/* Declarations of FatFs API */
 #include "diskio.h"		/* Declarations of disk I/O functions */
-
+#include <stddef.h>
 
 
 
@@ -456,6 +456,7 @@ typedef struct {
 
 #define	DIR_Name			0		/* Short file name (11) */
 #define	DIR_Attr			11		/* Attribute (1) */
+#define DIR_HU68K_EXNAME	12		/* Human68k extended filename part (10) */
 #define	DIR_NTres			12		/* NT flag (1) */
 #define DIR_CrtTimeTenth	13		/* Created time sub-second (1) */
 #define	DIR_CrtTime			14		/* Created time (2) */
@@ -507,8 +508,16 @@ static
 FILESEM	Files[_FS_LOCK];	/* Open object lock semaphores */
 #endif
 
+#if _USE_HUMAN68K && _USE_LFN != 0
+#error Cannot use LFN feature with HUMAN68K
+#endif
+
 #if _USE_LFN == 0			/* No LFN feature */
+#if _USE_HUMAN68K
+#define	DEF_NAMEBUF			BYTE sfn[22]
+#else
 #define	DEF_NAMEBUF			BYTE sfn[12]
+#endif
 #define INIT_BUF(dobj)		(dobj).fn = sfn
 #define	FREE_BUF()
 
@@ -1539,8 +1548,14 @@ FRESULT dir_find (
 //				printf("mem_cmp(%c%c%c%c%c%c%c%c.%c%c%c, %c%c%c%c%c%c%c%c.%c%c%c, 11);\n",
 //					dir[0], dir[1], dir[2], dir[3], dir[4], dir[5], dir[6], dir[7], dir[8], dir[9], dir[10],
 //					dp->fn[0], dp->fn[1], dp->fn[2], dp->fn[3], dp->fn[4], dp->fn[5], dp->fn[6], dp->fn[7], dp->fn[8], dp->fn[9], dp->fn[10]);
+#if _USE_HUMAN68K
+		if (!(dir[DIR_Attr] & AM_VOL) && !mem_cmp(dir, dp->fn, 11) &&
+				!mem_cmp(dir + DIR_HU68K_EXNAME, dp->fn + DIR_HU68K_EXNAME, 10)) /* Is it a valid entry? */
+			break;
+#else
 		if (!(dir[DIR_Attr] & AM_VOL) && !mem_cmp(dir, dp->fn, 11)) /* Is it a valid entry? */
 			break;
+#endif	/* #if _USE_HUMAN68K */
 #endif
 		res = dir_next(dp, 0);		/* Next entry */
 	} while (res == FR_OK);
@@ -1594,8 +1609,14 @@ FRESULT dir_read (
 			}
 		}
 #else		/* Non LFN configuration */
+#if _USE_HUMAN68K
+		// Allow filenames that start with a dot.
+		if (c != DDE && a != AM_LFN && (int)(a == AM_VOL) == vol)	/* Is it a valid entry? */
+			break;
+#else
 		if (c != DDE && (_FS_RPATH || c != '.') && a != AM_LFN && (int)(a == AM_VOL) == vol)	/* Is it a valid entry? */
 			break;
+#endif
 #endif
 		res = dir_next(dp, 0);				/* Next entry */
 		if (res != FR_OK) break;
@@ -1745,6 +1766,51 @@ void get_fileinfo (		/* No return code */
 	FILINFO* fno	 	/* Pointer to the file information to be filled */
 )
 {
+#if _USE_HUMAN68K
+// -------------------------------------------------------------------------
+// Human68K can handle filenames of (18+3) characters,
+// but it does not use the VFAT format.
+// -------------------------------------------------------------------------
+	/* Get SFN */
+	TCHAR *p = fno->fname;
+	if (dp->sect == 0) {
+		*p = 0;		/* Terminate SFN string by a \0 */
+		return;
+	}
+
+	const BYTE *const dir = dp->dir;
+	const BYTE *s = dir;
+	const BYTE *q = dir + 8;
+
+	while (q > dir && q[-1] == ' ')
+		--q;
+	while (s < q)
+		*p++ = *s++;
+
+	s = dir + DIR_HU68K_EXNAME;
+	q = s + 10;
+	while (s < q) {
+		if (*s == 0)
+			break;
+		*p++ = *s++;
+	}
+
+	s = dir + 8;
+	if (*s != ' ') {
+		*p++ = '.';
+		q = s + 3;
+		while (q > (dir + 8) && q[-1] == ' ')
+			--q;
+		while (s < q)
+			*p++ = *s++;
+	}
+	*p = 0;
+		
+	fno->fattrib = dir[DIR_Attr];				/* Attribute */
+	fno->fsize = LD_DWORD(dir+DIR_FileSize);	/* Size */
+	fno->fdate = LD_WORD(dir+DIR_WrtDate);		/* Date */
+	fno->ftime = LD_WORD(dir+DIR_WrtTime);		/* Time */
+#else
 	UINT i;
 	TCHAR *p, c;
 
@@ -1798,6 +1864,7 @@ void get_fileinfo (		/* No return code */
 		}
 		p[i] = 0;	/* Terminate LFN string by a \0 */
 	}
+#endif
 #endif
 }
 #endif /* _FS_MINIMIZE <= 1 || _FS_RPATH >= 2*/
@@ -1945,6 +2012,7 @@ FRESULT create_name (
 	for (p = *path; *p == '/' || *p == '\\'; p++) ;	/* Strip duplicated separator */
 	sfn = dp->fn;
 	mem_set(sfn, ' ', 11);
+
 	si = i = b = 0; ni = 8;
 #if _FS_RPATH
 	if (p[si] == '.') { /* Is this a dot entry? */
@@ -1959,6 +2027,55 @@ FRESULT create_name (
 		return FR_OK;
 	}
 #endif
+#if _USE_HUMAN68K
+	mem_set(sfn + DIR_HU68K_EXNAME, 0, 10);
+	const char *const start = p;
+	for (;; p++) {
+		c = *p;
+		if (c < ' ' || c == '/')
+			break;
+	}
+	sfn[NS] = (c < ' ') ? NS_LAST : 0;
+
+	const char *end = p;
+	if (start == end) return FR_INVALID_NAME;
+
+	// find last dot
+	const char *dot = NULL;
+	while (--p > start) { /* NOT include first dot */
+		if (*p == '.') {
+			dot = p;
+			break;
+		}
+	}
+
+	// store ext(3)
+	if (dot == p && (end - p) <= 4 /* && p != start*/) {
+		char *q = sfn + 8;
+		p += 1;		// skip dot
+		while (p < end)
+			*q++ = *p++;
+		end = dot;
+	}
+
+	// store name(8)
+	p = start;
+	if ((end - p) > 18)
+		return FR_INVALID_NAME;		/* too long name*/
+	const char *pend = p + 8;
+	if (pend > end) pend = end;
+	char *q = sfn;
+	while (p < pend)
+		*q++ = *p++;
+
+	// store ex-name(10)
+	q = sfn + DIR_HU68K_EXNAME;
+	while (p < end)
+		*q++ = *p++;
+
+	*path = p;						/* Return pointer to the next segment */
+
+#else	/* #if _USE_HUMAN68K */
 	for (;;) {
 		c = (BYTE)p[si++];
 		if (c <= ' ' || c == '/' || c == '\\') break;	/* Break on end of segment */
@@ -2007,9 +2124,10 @@ FRESULT create_name (
 	if ((b & 0x0C) == 0x04) c |= NS_BODY;	/* NT flag (Name body has only small capital) */
 
 	sfn[NS] = c;		/* Store NT flag, File name is created */
+#endif	/* #if _USE_HUMAN68K */
 
 	return FR_OK;
-#endif
+#endif	/* #if _USE_LFN */
 }
 
 
